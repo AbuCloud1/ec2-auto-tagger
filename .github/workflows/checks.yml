@@ -1,0 +1,27 @@
+name: checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - run: terraform fmt -check -recursive terraform
+      - run: terraform -chdir=terraform/example init -backend=false
+      - run: terraform -chdir=terraform/example validate
+
+      - run: pip install -r requirements-dev.txt
+      - run: cfn-lint cloudformation/template.yaml
+      - run: pytest

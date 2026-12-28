@@ -1,0 +1,139 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Tags new EC2 instances with who launched them.
+
+Parameters:
+  Name:
+    Type: String
+    Default: ec2-auto-tagger
+    Description: Name used for every resource.
+  TagKey:
+    Type: String
+    Default: CreatedBy
+    Description: Tag key added to new instances.
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+    AllowedValues: [7, 14, 30, 90, 365]
+    Description: How long to keep the Lambda logs.
+
+Resources:
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${Name}
+      RetentionInDays: !Ref LogRetentionDays
+
+  LambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref Name
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: !Ref Name
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: TagInstances
+                Effect: Allow
+                Action: ec2:CreateTags
+                Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+                Condition:
+                  ForAllValues:StringEquals:
+                    aws:TagKeys: [!Ref TagKey]
+              - Sid: WriteLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt LogGroup.Arn
+
+  Function:
+    Type: AWS::Lambda::Function
+    DependsOn: LogGroup
+    Properties:
+      FunctionName: !Ref Name
+      Role: !GetAtt LambdaRole.Arn
+      Runtime: python3.13
+      Handler: index.handler
+      Timeout: 30
+      Environment:
+        Variables:
+          TAG_KEY: !Ref TagKey
+      Code:
+        ZipFile: |
+          import os
+
+          import boto3
+
+          ec2 = boto3.client("ec2")
+
+
+          def get_creator(identity):
+              if identity.get("type") == "IAMUser":
+                  return identity["userName"]
+              return identity.get("arn", "unknown").split("/")[-1]
+
+
+          def handler(event, context):
+              tag_key = os.environ["TAG_KEY"]
+              detail = event["detail"]
+
+              if detail.get("errorCode"):
+                  print("Launch failed, nothing to tag")
+                  return []
+
+              creator = get_creator(detail["userIdentity"])
+              to_tag = []
+
+              for instance in detail["responseElements"]["instancesSet"]["items"]:
+                  existing = [t["key"] for t in instance.get("tagSet", {}).get("items", [])]
+                  if tag_key not in existing:
+                      to_tag.append(instance["instanceId"])
+
+              if to_tag:
+                  ec2.create_tags(
+                      Resources=to_tag,
+                      Tags=[{"Key": tag_key, "Value": creator[:256]}],
+                  )
+
+              print(f"Tagged {to_tag} with {tag_key}={creator}")
+              return to_tag
+
+  LaunchRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Ref Name
+      Description: Matches EC2 launches recorded by CloudTrail.
+      EventPattern:
+        source: [aws.ec2]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [ec2.amazonaws.com]
+          eventName: [RunInstances]
+      Targets:
+        - Id: lambda
+          Arn: !GetAtt Function.Arn
+
+  AllowEventBridge:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Function
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt LaunchRule.Arn
+
+Outputs:
+  FunctionName:
+    Description: Name of the Lambda function.
+    Value: !Ref Function
+  LogGroupName:
+    Description: Where to look when checking a run.
+    Value: !Ref LogGroup
